@@ -7,7 +7,9 @@ import type { LedgerEntry } from "./types.js";
  *
  * post-commit 훅은 우회될 수 있다. 직접 확인한 결과(git 2.x):
  * - `commit --no-verify`, `--amend`, cherry-pick, rebase, revert → 훅이 실행된다
- * - `merge --no-ff`로 생긴 병합 커밋 → 훅이 실행되지 않는다 (post-merge만 돈다)
+ * - `merge --no-ff`로 생긴 병합 커밋 → post-commit은 실행되지 않고 post-merge만 돈다.
+ *   그래서 install이 post-merge 훅도 설치해 병합 커밋을 기록한다. 훅 설치 전 병합이나
+ *   다른 사본에서 만든 병합은 여전히 기록이 없을 수 있어 경고로 남긴다.
  * - `-c core.hooksPath=...`로 훅 경로를 바꾸거나, 훅을 설치하지 않은 곳에서 만든
  *   커밋 → 기록이 남지 않는다
  *
@@ -43,6 +45,8 @@ export interface CompletenessResult {
   missing: HistoryCommit[];
   /** 원장에 기록이 없는 병합 커밋 — 훅이 원래 돌지 않는 동작이라 실패로 보지 않는다 */
   unrecordedMerges: HistoryCommit[];
+  /** post-merge 훅으로 원장에 기록된 병합 커밋 수 */
+  recordedMerges: number;
   /** 기록은 됐지만 바뀐 파일이 어떤 보안 검사에도 포함되지 않은 커밋 */
   scanGaps: ScanGap[];
   /** 커밋 시점 검사는 없었지만 이후 검사(scan --all 등)에 파일이 모두 포함된 커밋 수 */
@@ -80,6 +84,7 @@ export function checkCompleteness(
     recorded: 0,
     missing: [],
     unrecordedMerges: [],
+    recordedMerges: 0,
     scanGaps: [],
     lateScanned: 0,
     orphaned: [],
@@ -89,6 +94,7 @@ export function checkCompleteness(
     const gen = generatedByCommit.get(c.hash);
     if (c.parents.length > 1) {
       if (!gen) result.unrecordedMerges.push(c);
+      else result.recordedMerges++;
       continue;
     }
     result.checked++;

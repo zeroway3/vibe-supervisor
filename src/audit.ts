@@ -32,6 +32,8 @@ export interface AuditOptions {
   since?: string;
   /** 승인자 SSH 키 목록 (ssh-keygen ALLOWED SIGNERS 형식) */
   allowedSignersFile?: string;
+  /** 켜면 서명 없이 기록된 승인도 실패로 본다 (config approval.requireSignature 또는 --require-signed-approvals) */
+  requireSignedApprovals?: boolean;
 }
 
 export async function runAudit(repoRoot: string, trustedPem?: string, opts: AuditOptions = {}): Promise<AuditResult> {
@@ -58,13 +60,14 @@ export async function runAudit(repoRoot: string, trustedPem?: string, opts: Audi
   }
 
   const completeness = auditCompleteness(repoRoot, entries, opts.since);
-  const approvalSignatures = checkLedgerApprovals(entries, opts.allowedSignersFile);
+  const approvalSignatures = checkLedgerApprovals(entries, opts.allowedSignersFile, Boolean(opts.requireSignedApprovals));
 
   const ok =
     integrity.ok &&
     crossCheck.issues.length === 0 &&
     anchorChecks.every((a) => a.token.ok) &&
     completeness.missing.length === 0 &&
-    approvalSignatures.failed.length === 0;
+    approvalSignatures.failed.length === 0 &&
+    !(approvalSignatures.signatureRequired && approvalSignatures.unsigned > 0);
   return { entries, integrity, findings, crossCheck, anchorChecks, approvalSignatures, completeness, ok };
 }

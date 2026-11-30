@@ -12,7 +12,8 @@ import { rescanEvidence } from "../ledger/rescan.js";
 import type { FileHash, LedgerEntry } from "../ledger/types.js";
 import { loadConfig } from "../config/store.js";
 import { AnchorStore } from "../timestamp/store.js";
-import { requestTimestamp } from "../timestamp/rfc3161.js";
+import { requestTimestampWithFallback } from "../timestamp/rfc3161.js";
+import { tsaChain } from "../config/types.js";
 
 /** 이번 검사에서 더는 나오지 않은 기존 미승인 항목을 알려준다. 상태는 자동으로 바꾸지
  * 않는다 — "고쳤다"는 판단은 사람이 --fixed로 기록해야 원장의 의미가 산다. */
@@ -34,7 +35,7 @@ function reportResolvedByThisScan(repoRoot: string, commitHash: string) {
 }
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
-const RULESET_PATH = join(__dirname, "..", "..", "rulesets", "ko-baseline-v1.yaml");
+const RULESET_PATH = join(__dirname, "..", "..", "rulesets", "ko-baseline-v2.yaml");
 
 function git(args: string[], cwd: string): string {
   return execFileSync("git", args, { cwd, encoding: "utf-8" }).trim();
@@ -73,35 +74,70 @@ async function maybeAutoAnchor(repoRoot: string, allEntries: LedgerEntry[]) {
   }
 
   const tip = allEntries[allEntries.length - 1];
+  const chain = tsaChain(config);
   console.log(
     `[vibe-supervisor] 자동 앵커링 조건 충족(커밋 ${commitsSinceAnchor}건 경과) — ` +
-      `${config.autoAnchor.tsaUrl}에 요청 중...`
+      `${chain[0]}에 요청 중${chain.length > 1 ? ` (실패 시 대체 TSA ${chain.length - 1}곳)` : ""}...`
   );
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.autoAnchor.timeoutMs);
   try {
-    const result = await requestTimestamp(
+    const { result, url, failures } = await requestTimestampWithFallback(
       Buffer.from(tip.hash, "utf-8"),
-      config.autoAnchor.tsaUrl,
-      controller.signal
+      chain,
+      config.autoAnchor.timeoutMs
     );
+    for (const f of failures) console.warn(`[vibe-supervisor] ${f.url} 실패 — 다음 TSA로 넘어갑니다: ${f.error}`);
     const saved = anchorStore.save({
       ledgerEntryId: tip.id,
       anchoredHash: tip.hash,
-      tsaUrl: config.autoAnchor.tsaUrl,
+      tsaUrl: url,
       genTime: result.genTime,
       serialNumber: result.serialNumberHex,
       tokenDer: result.tokenDer,
     });
-    console.log(`[vibe-supervisor] 자동 앵커 #${saved.id} 저장 완료 (${result.genTime})`);
+    console.log(`[vibe-supervisor] 자동 앵커 #${saved.id} 저장 완료 (${url}, ${result.genTime})`);
   } catch (err: any) {
     console.warn(
       `[vibe-supervisor] 자동 앵커링 실패 — 다음 커밋에서 재시도합니다: ${err.message}`
     );
   } finally {
-    clearTimeout(timer);
     anchorStore.close();
+  }
+}
+
+/** 원장 기준으로 "이 경로의 이 내용(sha256)은 이미 검사됐다"는 집합을 만든다 — 커밋 기록의
+ * 파일 해시 뒤에, 같은 경로를 포함한 검사 기록이 있으면 그 내용은 검사된 것으로 본다. */
+function scannedContent(entries: LedgerEntry[]): Set<string> {
+  const covered = new Set<string>();
+  const scans = entries.filter((e) => e.payload?.kind === "detected" && e.fileHashes.length > 0);
+  const generated = entries.filter((e) => e.eventType === "generated");
+  for (const e of generated) {
+    for (const f of e.fileHashes) {
+      // 이 커밋 이후 같은 경로를 다시 바꾼 커밋이 있으면, 그 뒤의 검사는 다른 내용을 본 것이다.
+      const nextChange = generated.find((g) => g.id > e.id && g.fileHashes.some((h) => h.path === f.path));
+      const seen = scans.some(
+        (s) => s.id > e.id && (!nextChange || s.id < nextChange.id) && s.fileHashes.some((h) => h.path === f.path)
+      );
+      if (seen) covered.add(`${f.path}\0${f.hash}`);
+    }
+  }
+  return covered;
+}
+
+/**
+ * post-merge 훅으로 불렸을 때 기록할 병합 커밋인지 판단한다. git merge는 post-commit
+ * 훅을 실행하지 않아서(직접 확인), 병합 커밋은 post-merge 훅에서 따로 남긴다.
+ * - fast-forward(병합 커밋이 안 생김)·squash 병합 → 기록할 새 커밋이 없다
+ * - 다른 곳에서 만든 병합 커밋으로 fast-forward된 경우 → 이 사본에서 만든 커밋이
+ *   아니므로 지금 사용자 이름으로 기록하지 않는다(첫 부모가 직전 HEAD인지로 구분)
+ */
+function isLocalMergeCommit(repoRoot: string, commitHash: string): boolean {
+  const parents = git(["rev-list", "--parents", "-n", "1", commitHash], repoRoot).split(" ").slice(1);
+  if (parents.length < 2) return false;
+  try {
+    return git(["rev-parse", "ORIG_HEAD"], repoRoot) === parents[0];
+  } catch {
+    return false;
   }
 }
 
@@ -111,12 +147,25 @@ async function main() {
   const commitMessage = git(["log", "-1", "--pretty=%B", commitHash], repoRoot);
   const actor = git(["config", "user.email"], repoRoot) || "unknown";
 
+  const fromPostMerge = process.argv.includes("--merge");
+  if (fromPostMerge && !isLocalMergeCommit(repoRoot, commitHash)) return;
+
+  const parents = git(["rev-list", "--parents", "-n", "1", commitHash], repoRoot).split(" ").slice(1);
+  const isMerge = parents.length > 1;
+  if (isMerge) {
+    // 같은 병합 커밋을 두 번 남기지 않는다(충돌 해결 후 commit은 post-commit이 이미 기록).
+    const existing = new Ledger(join(repoRoot, ".vibe-supervisor", "ledger.db"));
+    const already = existing.all().some((e) => e.eventType === "generated" && e.commitHash === commitHash);
+    existing.close();
+    if (already) return;
+  }
+
   // --root: 부모가 없는 첫 커밋(root commit)도 빈 트리와 비교해 변경 파일로
   // 잡아낸다. 이게 없으면 저장소의 첫 커밋이 항상 "파일 0개"로 기록된다.
-  const changedFiles = git(
-    ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commitHash],
-    repoRoot
-  )
+  // 병합 커밋은 diff-tree가 기본으로 충돌 파일만 보여주므로, 첫 부모(병합 전 내
+  // 브랜치)와 비교해 "이 병합으로 들어온 파일"을 기록·검사 대상으로 삼는다.
+  const diffBase = isMerge ? [parents[0], commitHash] : ["--root", commitHash];
+  const changedFiles = git(["diff-tree", "--no-commit-id", "--name-only", "-r", ...diffBase], repoRoot)
     .split("\n")
     .filter(Boolean);
 
@@ -127,7 +176,7 @@ async function main() {
   // 실패하면 빈 해시로 넘어가지 않고 그대로 실패시킨다 — 틀린 해시가 원장에
   // 조용히 들어가는 쪽이 기록이 빠지는 것보다 나쁘다.
   const existingFiles = new Set(
-    git(["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "--diff-filter=d", commitHash], repoRoot)
+    git(["diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=d", ...diffBase], repoRoot)
       .split("\n")
       .filter(Boolean)
   );
@@ -152,13 +201,13 @@ async function main() {
     aiTool,
     originConfidence: confidence,
     fileHashes,
-    payload: { kind: "generated", aiRatio, originSource, signature },
+    payload: { kind: "generated", aiRatio, originSource, signature, ...(isMerge ? { merge: { parents } } : {}) },
   });
   const allEntries = ledger.all();
   ledger.close();
 
   console.log(
-    `[vibe-supervisor] 커밋 ${commitHash.slice(0, 8)} 기록 완료 — ` +
+    `[vibe-supervisor] ${isMerge ? "병합 " : ""}커밋 ${commitHash.slice(0, 8)} 기록 완료 — ` +
       `출처: ${confidence}${aiTool ? ` (${aiTool}${aiRatio !== null ? `, ratio=${aiRatio}` : ""})` : ""}, ` +
       `파일 ${fileHashes.length}개, 원장 #${entry.id}, 서명: ${signature.status}` +
       `${signature.signer ? ` (${signature.signer})` : ""}`
@@ -167,7 +216,25 @@ async function main() {
   // 커밋 시점 증분 검사 — 바뀐 파일만 본다(전체 검사는 느려서 개발자가 꺼버린다).
   // semgrep이 없거나 VS_SKIP_SCAN=1이면 건너뛰고, 나중에 'scan'으로 돌릴 수 있다.
   // 삭제된 파일은 검사 대상에서 뺀다.
-  const scanTargets = [...existingFiles];
+  let scanTargets = [...existingFiles];
+  if (isMerge) {
+    // 병합으로 들어온 파일 중 "똑같은 내용이 이미 이 원장에서 검사된" 파일(대개 브랜치
+    // 커밋 시점에 검사됨)은 다시 검사하지 않는다 — 다시 검사하면 같은 발견사항이
+    // 새 번호로 또 생긴다. 충돌 해결 등으로 병합에서 내용이 새로 만들어진 파일만 검사한다.
+    const covered = scannedContent(allEntries.filter((e) => e.id < entry.id));
+    const before = scanTargets.length;
+    const hashOf = new Map(fileHashes.map((f) => [f.path, f.hash]));
+    scanTargets = scanTargets.filter((p) => !covered.has(`${p}\0${hashOf.get(p)}`));
+    if (before > scanTargets.length) {
+      console.log(
+        `[vibe-supervisor] 병합으로 들어온 파일 ${before}개 중 ${before - scanTargets.length}개는 같은 내용이 이미 검사돼 있어 건너뜁니다.`
+      );
+    }
+    if (scanTargets.length === 0) {
+      await maybeAutoAnchor(repoRoot, allEntries);
+      return;
+    }
+  }
   if (process.env.VS_SKIP_SCAN !== "1" && scanTargets.length > 0) {
     if (!isSemgrepAvailable()) {
       console.log("[vibe-supervisor] semgrep이 없어 커밋 시점 검사는 건너뜁니다 — 설치 후 'vibe-supervisor scan'으로 검사할 수 있습니다.");

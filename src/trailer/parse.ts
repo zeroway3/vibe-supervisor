@@ -16,7 +16,7 @@ export interface TrailerResult {
   /** AI-Generated 트레일러의 ratio. 0~1 범위를 벗어나거나 없으면 null. */
   aiRatio: number | null;
   confidence: "confirmed" | "estimated" | "unknown";
-  originSource: "ai-generated-trailer" | "co-author-trailer" | "none";
+  originSource: "ai-generated-trailer" | "co-author-trailer" | "tool-marker" | "none";
 }
 
 const TRAILER_PATTERN = /^AI-Generated:\s*([a-zA-Z0-9_-]+)(?:,\s*ratio=([0-9.]+))?\s*$/m;
@@ -32,6 +32,13 @@ const AI_CO_AUTHORS: Array<{ match: RegExp; tool: string }> = [
   { match: /codex|openai/i, tool: "codex" },
   { match: /gemini/i, tool: "gemini" },
   { match: /devin/i, tool: "devin" },
+];
+
+// AI 도구가 커밋 본문에 스스로 넣는 고정 문구. 줄 전체가 이 문구일 때만 본다 —
+// 사람이 쓴 설명 중간에 도구 이름이 나온 것까지 AI 생성으로 세면 과장이 된다.
+const AI_BODY_MARKERS: Array<{ match: RegExp; tool: string }> = [
+  { match: /^\s*(🤖\s*)?Generated with \[?Claude Code\]?(\(https?:\/\/\S+\))?\s*$/im, tool: "claude" },
+  { match: /^\s*(🤖\s*)?Generated (with|by) \[?(OpenAI )?Codex\]?.*$/im, tool: "codex" },
 ];
 
 export function parseAiTrailer(commitMessage: string): TrailerResult {
@@ -50,6 +57,13 @@ export function parseAiTrailer(commitMessage: string): TrailerResult {
     const hit = AI_CO_AUTHORS.find((a) => a.match.test(m[1]));
     if (hit) {
       return { aiTool: hit.tool, aiRatio: null, confidence: "estimated", originSource: "co-author-trailer" };
+    }
+  }
+
+  // 공동작성자 트레일러를 지워도 남는, 도구가 본문에 자동으로 넣는 문구.
+  for (const b of AI_BODY_MARKERS) {
+    if (b.match.test(commitMessage)) {
+      return { aiTool: b.tool, aiRatio: null, confidence: "estimated", originSource: "tool-marker" };
     }
   }
 

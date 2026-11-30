@@ -202,6 +202,8 @@ export interface ApprovalSignatureSummary {
   /** invalid + untrusted — verify를 실패시키는 것들 */
   failed: LedgerApprovalCheck[];
   allowedSignersUsed: boolean;
+  /** 서명 필수 정책으로 검증했는가 — 켜져 있으면 서명 없는 승인도 실패로 본다. */
+  signatureRequired: boolean;
 }
 
 /** 원장의 승인 레코드마다 서명을 다시 검증한다. 원장 체인이 이미 "레코드가
@@ -210,7 +212,8 @@ export interface ApprovalSignatureSummary {
  * 선택 기능이고, 리포트에 비율로 드러난다. */
 export function checkLedgerApprovals(
   entries: LedgerEntry[],
-  allowedSignersFile?: string
+  allowedSignersFile?: string,
+  signatureRequired = false
 ): ApprovalSignatureSummary {
   const checks: LedgerApprovalCheck[] = [];
   for (const e of entries) {
@@ -242,5 +245,6 @@ export function checkLedgerApprovals(
     trusted: signed.filter((c) => c.check!.status === "trusted").length,
     failed: signed.filter((c) => c.check!.status === "invalid" || c.check!.status === "untrusted"),
     allowedSignersUsed: Boolean(allowedSignersFile),
+    signatureRequired,
   };
 }

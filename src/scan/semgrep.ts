@@ -71,7 +71,8 @@ export function runSemgrepScan(
 ): { findings: Finding[]; ruleset: RulesetInfo } {
   const rulesetContent = readFileSync(rulesetPath);
   const rulesetHash = createHash("sha256").update(rulesetContent).digest("hex");
-  const rulesetVersion = "ko-baseline-v1"; // 파일명과 함께 리포트에 같이 찍힘
+  // 룰셋 버전은 파일명에서 읽는다(ko-baseline-v2.yaml → ko-baseline-v2) — 파일과 버전 표기가 어긋나지 않게.
+  const rulesetVersion = rulesetVersionOf(rulesetPath);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "vs-scan-"));
   const sarifPath = join(tmpDir, "out.sarif");
@@ -147,4 +148,9 @@ function existsOrThrow(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** 룰셋 파일 경로에서 리포트에 찍을 버전 이름을 만든다. */
+export function rulesetVersionOf(rulesetPath: string): string {
+  return basename(rulesetPath).replace(/\.ya?ml$/i, "");
 }

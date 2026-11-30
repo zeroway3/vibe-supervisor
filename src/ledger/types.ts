@@ -27,6 +27,10 @@ export type LedgerPayload =
        * 만든 커밋"이라는 더 강한 근거가 된다. 선택 필드라 이 필드가 생기기
        * 전 원장도 그대로 검증된다. */
       signature?: { status: string; signer: string | null };
+      /** 병합 커밋이면 부모 커밋들. fileHashes는 첫 부모(병합 전 브랜치) 대비 이 병합으로
+       * 바뀐 파일이다. git merge는 post-commit 훅을 돌리지 않아 post-merge 훅이 남긴다.
+       * 선택 필드라 이 필드가 생기기 전 원장도 그대로 검증된다. */
+      merge?: { parents: string[] };
     }
   | {
       kind: "detected";
