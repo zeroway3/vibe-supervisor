@@ -93,8 +93,10 @@ $VS verify
 step "8. 심사 제출용 리포트 생성"
 $VS report -o "$REPO/report.md"
 $VS report -o "$REPO/report.html"
+$VS report -o "$REPO/report.pdf" || echo "(PDF 변환 실패 — Edge/Chrome이 없으면 report.html을 브라우저에서 인쇄하세요)"
 echo "리포트: $REPO/report.md"
-echo "인쇄용: $REPO/report.html (브라우저에서 열고 '인쇄 / PDF로 저장')"
+echo "인쇄용: $REPO/report.html"
+echo "제출용: $REPO/report.pdf"
 
 # 이하 변조 시나리오는 원본을 건드리지 않도록 복사본에서 한다.
 # expect_detected=0인 경우(DEMO_OFFLINE이라 앵커가 없을 때의 9-c)는 "미검출"이

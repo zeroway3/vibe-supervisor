@@ -59,10 +59,13 @@ function completenessSummary(c: CompletenessResult | undefined): { label: string
   if (c.lateScanned > 0) {
     parts.push(`\n- 커밋 시점이 아니라 이후 검사로만 확인된 커밋: ${c.lateScanned}건`);
   }
+  if (c.recordedMerges > 0) {
+    parts.push(`\n- 병합 커밋 ${c.recordedMerges}건은 병합 훅(post-merge)으로 기록·검사됐습니다.`);
+  }
   if (c.unrecordedMerges.length > 0) {
     parts.push(
-      `\n- 기록이 없는 병합 커밋: ${c.unrecordedMerges.length}건 — git merge는 커밋 훅을 실행하지 않아 누락으로 보지 않았습니다. ` +
-        `병합 과정에서 코드가 바뀌지 않았는지는 별도 확인이 필요합니다.`
+      `\n- 기록이 없는 병합 커밋: ${c.unrecordedMerges.length}건 — 병합 훅 설치 전이거나 다른 사본에서 만든 병합일 수 있어 ` +
+        `누락(실패)으로 보지 않았습니다. 병합 과정에서 코드가 바뀌지 않았는지는 별도 확인이 필요합니다.`
     );
   }
   if (c.orphaned.length > 0) {
@@ -81,10 +84,13 @@ function approvalSignatureSummary(s: ApprovalSignatureSummary | undefined): { la
   const failRows = s.failed.map(
     (f) => `- ❌ 원장 #${f.entryId} (발견사항 #${f.findingId}, ${cell(f.actor)}): ${f.check!.message}`
   );
+  const policyViolation = s.signatureRequired && s.unsigned > 0;
   const label =
     s.failed.length > 0
       ? `❌ ${s.failed.length}건 서명 검증 실패`
-      : s.good === 0
+      : policyViolation
+        ? `❌ 서명 필수 정책 위반 — ${s.unsigned}건 서명 없음`
+        : s.good === 0
         ? `⚠ ${s.total}건 모두 서명 없음 (git 이메일 자기신고)`
         : `${s.unsigned === 0 ? "✅" : "⚠"} ${s.good}/${s.total}건 서명 유효` +
           (s.allowedSignersUsed ? ` (본인 키 확인 ${s.trusted}건)` : " (키 소유자 미확인)");
@@ -103,6 +109,9 @@ function approvalSignatureSummary(s: ApprovalSignatureSummary | undefined): { la
     detail:
       `| 원장 | 발견사항 | 처리자 | 서명 | 키 지문 |\n|---|---|---|---|---|\n${rows}` +
       (failRows.length > 0 ? `\n\n${failRows.join("\n")}` : "") +
+      (s.signatureRequired
+        ? `\n\n> 서명 필수 정책으로 검증했습니다 — 서명 없이 기록된 승인은 실패로 봅니다.`
+        : "") +
       (s.allowedSignersUsed
         ? ""
         : `\n\n> 서명이 맞는지는 확인했지만, 그 키가 처리자 본인의 것인지는 확인하지 않았습니다. ` +
@@ -382,7 +391,7 @@ ${
 | 신뢰도 | 판정 근거 | 건수 | 비율 |
 |---|---|---|---|
 | 확정 (confirmed) | 개발자가 \`AI-Generated\` 트레일러로 직접 선언 | ${origin.confirmed} | ${pct(origin.confirmed, origin.total)} |
-| 추정 (estimated) | AI 도구가 붙인 공동작성자 트레일러(\`Co-Authored-By\`) | ${origin.estimated} | ${pct(origin.estimated, origin.total)} |
+| 추정 (estimated) | AI 도구가 붙인 공동작성자 트레일러(\`Co-Authored-By\`)나 도구 자동 문구(\`Generated with Claude Code\` 등) | ${origin.estimated} | ${pct(origin.estimated, origin.total)} |
 | 미상 (unknown) | 신호 없음 — AI 미사용이 아니라 "모름" | ${origin.unknown} | ${pct(origin.unknown, origin.total)} |
 
 ${origin.tools.size > 0 ? `도구별: ${[...origin.tools].map(([t, n]) => `${t} ${n}건`).join(", ")}` : ""}

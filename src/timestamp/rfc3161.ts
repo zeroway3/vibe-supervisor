@@ -34,7 +34,12 @@ export interface TokenVerification {
  * 가볍게 넘길 결정이 아니다. */
 export const KNOWN_TSA_URLS = {
   freetsa: "https://freetsa.org/tsr",
+  digicert: "http://timestamp.digicert.com",
 };
+
+/** 기본 TSA 순서. 앞에서부터 시도하고 실패하면 다음 기관으로 넘어간다 — FreeTSA는
+ * 무료 서비스라 가끔 응답이 끊긴다(2026-11-30 시연 리허설에서 실제로 실패, 재시도 시 성공). */
+export const DEFAULT_TSA_CHAIN = [KNOWN_TSA_URLS.freetsa, KNOWN_TSA_URLS.digicert];
 
 function toArrayBuffer(buf: Buffer | Uint8Array): ArrayBuffer {
   // Buffer의 ArrayBufferLike(SharedArrayBuffer 포함 가능)를 pkijs가 기대하는
@@ -197,4 +202,52 @@ function stripLeadingZeros(b: Buffer): Buffer {
   let i = 0;
   while (i < b.length - 1 && b[i] === 0) i++;
   return b.subarray(i);
+}
+
+export interface TimestampAttempt {
+  url: string;
+  error: string;
+}
+
+/**
+ * TSA 목록을 앞에서부터 하나씩 시도해, 처음으로 검증까지 통과한 토큰을 돌려준다.
+ * 기관마다 시도 시간을 따로 준다(timeoutMs) — 앞 기관이 멈춰도 다음 기관을 시도할
+ * 시간이 남아야 한다. 모두 실패하면 기관별 실패 사유를 모아 던진다.
+ *
+ * 응답 검증(nonce·imprint·서명)은 requestTimestamp가 기관마다 그대로 한다 —
+ * 대체 기관이라고 검증을 느슨하게 하지 않는다.
+ */
+export async function requestTimestampWithFallback(
+  data: Buffer,
+  tsaUrls: string[],
+  timeoutMs?: number,
+  request: typeof requestTimestamp = requestTimestamp,
+  /** 목록 전체를 몇 바퀴 시도할지. 로컬 네트워크가 잠깐 끊기면 모든 기관이 함께
+   * 실패한다(2026-11-30 리허설에서 두 기관 동시 연결 시간 초과를 실제로 겪음) —
+   * 수동 anchor는 잠깐 쉬고 한 바퀴 더 돈다. 커밋 훅은 커밋을 오래 붙잡지 않게 1바퀴. */
+  rounds = 1,
+  retryDelayMs = 3000
+): Promise<{ result: TimestampResult; url: string; failures: TimestampAttempt[] }> {
+  const urls = [...new Set(tsaUrls.filter(Boolean))];
+  if (urls.length === 0) throw new Error("TSA URL이 하나도 없습니다.");
+  const failures: TimestampAttempt[] = [];
+  const attempts = Array.from({ length: Math.max(1, rounds) }, (_, r) => urls.map((url, i) => ({ url, wait: r > 0 && i === 0 }))).flat();
+  for (const { url, wait } of attempts) {
+    if (wait && retryDelayMs > 0) await new Promise((res) => setTimeout(res, retryDelayMs));
+    const controller = timeoutMs ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      const result = await request(data, url, controller?.signal);
+      return { result, url, failures };
+    } catch (err: any) {
+      const msg =
+        err?.name === "AbortError"
+          ? `${timeoutMs}ms 안에 응답 없음`
+          : `${err?.message ?? String(err)}${err?.cause?.message ? ` (${err.cause.message})` : ""}`;
+      failures.push({ url, error: msg });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw new Error(`모든 TSA 요청 실패 — ${failures.map((f) => `${f.url}: ${f.error}`).join(" / ")}`);
 }

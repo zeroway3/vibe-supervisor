@@ -1,18 +1,21 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ledger } from "../ledger/db.js";
 import { FindingsStore } from "../findings/store.js";
 import { isSemgrepAvailable, scanAndRecord } from "../scan/run.js";
+import { rulesetVersionOf } from "../scan/semgrep.js";
 import { importSarif } from "../scan/sarif-import.js";
 import { generateReport } from "../report/generate.js";
 import { renderReportHtml } from "../report/html.js";
 import { AnchorStore } from "../timestamp/store.js";
-import { requestTimestamp, KNOWN_TSA_URLS } from "../timestamp/rfc3161.js";
+import { requestTimestampWithFallback } from "../timestamp/rfc3161.js";
+import { htmlToPdf } from "../report/pdf.js";
+import { tsaChain } from "../config/types.js";
 import { runAudit } from "../audit.js";
 import { resolveAllowedSigners, resolveSigningKey, signApproval, type ApprovalSignature } from "../signing/approval.js";
 import { DECISION_LABEL, type FindingDecision } from "../report/types.js";
@@ -23,7 +26,7 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const HOOK_SCRIPT = join(__dirname, "..", "hooks", "post-commit.js");
 // 패키지 루트 기준 고정 룰셋 — repo 어디서 vibe-supervisor를 실행해도 항상
 // 같은 룰 파일을 쓴다(재현성의 전제조건).
-const RULESET_PATH = join(__dirname, "..", "..", "rulesets", "ko-baseline-v1.yaml");
+const RULESET_PATH = join(__dirname, "..", "..", "rulesets", "ko-baseline-v2.yaml");
 
 function vsDir(repoRoot: string) {
   return join(repoRoot, ".vibe-supervisor");
@@ -53,6 +56,11 @@ function readTrustedPem(path: string | undefined): string | undefined {
 
 const short = (h: string) => h.slice(0, 8);
 
+/** 서명 필수 여부 — 명령 옵션이나 저장소 설정(approval.requireSignature) 중 하나라도 켜져 있으면 적용. */
+function requireSigned(repoRoot: string, flag: boolean | undefined): boolean {
+  return Boolean(flag) || loadConfig(join(vsDir(repoRoot), "config.json")).approval.requireSignature;
+}
+
 function printCompleteness(c: CompletenessResult) {
   if (c.baseline === null) {
     console.log("[4/5] (참고) 현재 브랜치 이력에 원장에 기록된 커밋이 없어 기록 누락을 확인할 범위가 없습니다.");
@@ -72,10 +80,13 @@ function printCompleteness(c: CompletenessResult) {
   }
 
   // 아래는 실패가 아니라 확인이 필요한 경고 — verify 결과(exit code)에는 반영하지 않는다.
+  if (c.recordedMerges > 0) {
+    console.log(`      병합 커밋 ${c.recordedMerges}건은 병합 훅(post-merge)으로 기록됨.`);
+  }
   if (c.unrecordedMerges.length > 0) {
     console.log(
-      `      ⚠ 기록이 없는 병합 커밋 ${c.unrecordedMerges.length}건 — git merge는 post-commit 훅을 실행하지 않습니다. ` +
-        `병합 과정에서 코드가 바뀌지 않았는지 확인이 필요합니다.`
+      `      ⚠ 기록이 없는 병합 커밋 ${c.unrecordedMerges.length}건 — 병합 훅 설치 전이거나 다른 사본에서 만든 병합일 수 있습니다. ` +
+        `병합 과정에서 코드가 바뀌지 않았는지 확인이 필요합니다. (병합 훅은 'vibe-supervisor install'을 다시 실행하면 추가됩니다)`
     );
   }
   if (c.scanGaps.length > 0) {
@@ -105,23 +116,53 @@ program.name("vibe-supervisor").description(
 
 program
   .command("install")
-  .description("현재 저장소의 .git/hooks/post-commit에 연결한다")
-  .action(() => {
+  .description("현재 저장소에 post-commit(커밋 기록)·post-merge(병합 커밋 기록) 훅을 연결한다")
+  .option("--auto-anchor", "설치하면서 자동 앵커링(커밋 N건/N시간마다 TSA 등록)도 켠다")
+  .action((opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
-    const hookPath = join(repoRoot, ".git", "hooks", "post-commit");
+    // worktree·core.hooksPath 설정까지 따르도록 git에게 훅 디렉터리를 묻는다.
+    const hooksDir = resolve(repoRoot, git(["rev-parse", "--git-path", "hooks"], repoRoot));
+    if (!existsSync(hooksDir)) mkdirSync(hooksDir, { recursive: true });
+    // Windows 경로의 역슬래시는 sh에서 이스케이프로 읽히므로 슬래시로 바꾼다.
+    const script = HOOK_SCRIPT.replace(/\\/g, "/");
+    const hooks: Array<{ name: string; body: string }> = [
+      { name: "post-commit", body: `#!/bin/sh\nnode "${script}"\n` },
+      { name: "post-merge", body: `#!/bin/sh\nnode "${script}" --merge\n` },
+    ];
 
-    if (existsSync(hookPath)) {
-      console.error(
-        `이미 post-commit 훅이 있습니다 (${hookPath}). 기존 훅을 덮어쓰지 않습니다 — ` +
-          `수동으로 'node ${HOOK_SCRIPT}' 호출을 추가해주세요.`
-      );
-      process.exit(1);
+    let conflict = false;
+    for (const h of hooks) {
+      const hookPath = join(hooksDir, h.name);
+      if (existsSync(hookPath)) {
+        if (readFileSync(hookPath, "utf-8").includes(script)) {
+          console.log(`${h.name} 훅은 이미 설치돼 있습니다: ${hookPath}`);
+        } else {
+          conflict = true;
+          console.error(
+            `이미 다른 ${h.name} 훅이 있습니다 (${hookPath}). 기존 훅을 덮어쓰지 않습니다 — ` +
+              `수동으로 '${h.body.split("\n")[1]}' 호출을 추가해주세요.`
+          );
+        }
+        continue;
+      }
+      writeFileSync(hookPath, h.body);
+      chmodSync(hookPath, 0o755);
+      console.log(`${h.name} 훅을 설치했습니다: ${hookPath}`);
     }
 
-    // Windows 경로의 역슬래시는 sh에서 이스케이프로 읽히므로 슬래시로 바꾼다.
-    writeFileSync(hookPath, `#!/bin/sh\nnode "${HOOK_SCRIPT.replace(/\\/g, "/")}"\n`);
-    chmodSync(hookPath, 0o755);
-    console.log(`post-commit 훅을 설치했습니다: ${hookPath}`);
+    if (opts.autoAnchor) {
+      const configPath = join(vsDir(repoRoot), "config.json");
+      const config = loadConfig(configPath);
+      config.autoAnchor.enabled = true;
+      saveConfig(configPath, config);
+      console.log(
+        `자동 앵커링을 켰습니다 — 커밋 ${config.autoAnchor.everyNCommits}건 또는 ${config.autoAnchor.maxAgeHours}시간마다 ` +
+          `${tsaChain(config).join(" → ")} 순서로 등록합니다.`
+      );
+    } else {
+      console.log("(참고) 자동 앵커링은 꺼져 있습니다 — 앵커 사이 구간을 줄이려면 'vibe-supervisor config --auto-anchor on'.");
+    }
+    if (conflict) process.exitCode = 1;
     if (!isSemgrepAvailable()) {
       console.log("(참고) semgrep이 없어 커밋 시점 검사는 건너뜁니다. 'pip install semgrep' 또는 'docker pull semgrep/semgrep:1.95.0' 후 자동으로 동작합니다.");
     }
@@ -136,12 +177,14 @@ program
     "--allowed-signers <file>",
     "승인자 SSH 키 목록(ssh-keygen ALLOWED SIGNERS 형식). 없으면 git config gpg.ssh.allowedSignersFile을 쓴다"
   )
+  .option("--require-signed-approvals", "서명 없이 기록된 승인도 실패로 본다 (config의 approval.requireSignature가 켜져 있으면 자동 적용)")
   .action(async (opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
     requireLedger(repoRoot);
     const audit = await runAudit(repoRoot, readTrustedPem(opts.tsaCa), {
       since: opts.since,
       allowedSignersFile: resolveAllowedSigners(repoRoot, opts.allowedSigners),
+      requireSignedApprovals: requireSigned(repoRoot, opts.requireSignedApprovals),
     });
 
     // 1) 해시 체인
@@ -203,6 +246,13 @@ program
       for (const f of sigs.failed) {
         console.error(`[5/5] 승인 서명 실패 — 원장 #${f.entryId} (발견사항 #${f.findingId}, ${f.actor}): ${f.check!.message}`);
       }
+      if (sigs.signatureRequired && sigs.unsigned > 0) {
+        const unsignedIds = sigs.checks.filter((c) => !c.check).map((c) => `#${c.entryId}`);
+        console.error(
+          `[5/5] 서명 필수 정책 위반 — 서명 없이 기록된 승인 ${sigs.unsigned}건 (원장 ${unsignedIds.slice(0, 10).join(", ")}` +
+            `${unsignedIds.length > 10 ? " …" : ""}).`
+        );
+      }
       if (sigs.failed.length === 0) {
         const trust = sigs.allowedSignersUsed
           ? `그중 ${sigs.trusted}건은 허용 서명자 목록의 본인 키로 확인`
@@ -220,7 +270,7 @@ program
 program
   .command("anchor")
   .description("원장 체인의 현재 끝 해시를 외부 RFC3161 타임스탬프 기관(TSA)에 등록한다 — 소급 재생성 방지용")
-  .option("--tsa <url>", "TSA 엔드포인트 URL", KNOWN_TSA_URLS.freetsa)
+  .option("--tsa <url>", "이 TSA 한 곳만 쓴다. 생략하면 설정의 TSA 목록(기본 FreeTSA → DigiCert)을 차례로 시도한다")
   .action(async (opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
     const ledgerPath = requireLedger(repoRoot);
@@ -241,16 +291,29 @@ program
     }
     const tip = entries[entries.length - 1];
 
-    console.log(`[vibe-supervisor] ${opts.tsa}에 원장 #${tip.id}(hash=${tip.hash.slice(0, 16)}…) 타임스탬프 요청 중...`);
+    const config = loadConfig(join(vsDir(repoRoot), "config.json"));
+    const chain: string[] = opts.tsa ? [opts.tsa] : tsaChain(config);
+    console.log(
+      `[vibe-supervisor] ${chain[0]}에 원장 #${tip.id}(hash=${tip.hash.slice(0, 16)}…) 타임스탬프 요청 중` +
+        `${chain.length > 1 ? ` (실패 시 ${chain.slice(1).join(", ")})` : ""}...`
+    );
     try {
-      // requestTimestamp 안에서 nonce·imprint·서명을 확인한 토큰만 돌려준다.
-      const result = await requestTimestamp(Buffer.from(tip.hash, "utf-8"), opts.tsa);
+      // 기관마다 requestTimestamp 안에서 nonce·imprint·서명을 확인한 토큰만 돌려준다.
+      // 수동 실행이라 커밋 훅보다 넉넉하게 기다린다(기관당 20초, 목록 전체 2바퀴).
+      const { result, url, failures } = await requestTimestampWithFallback(
+        Buffer.from(tip.hash, "utf-8"),
+        chain,
+        20_000,
+        undefined,
+        2
+      );
+      for (const f of failures) console.warn(`[vibe-supervisor] ${f.url} 실패 — 다음 TSA로 넘어갑니다: ${f.error}`);
 
       const anchorStore = new AnchorStore(join(vsDir(repoRoot), "anchors.db"));
       const anchor = anchorStore.save({
         ledgerEntryId: tip.id,
         anchoredHash: tip.hash,
-        tsaUrl: opts.tsa,
+        tsaUrl: url,
         genTime: result.genTime,
         serialNumber: result.serialNumberHex,
         tokenDer: result.tokenDer,
@@ -258,7 +321,7 @@ program
       anchorStore.close();
 
       console.log(
-        `[vibe-supervisor] 앵커 #${anchor.id} 저장 완료 — TSA가 ${result.genTime}에 서명 ` +
+        `[vibe-supervisor] 앵커 #${anchor.id} 저장 완료 — ${url}가 ${result.genTime}에 서명 ` +
           `(serial=${result.serialNumberHex}, 서명·nonce 검증 통과). 'verify'로 언제든 재확인 가능.`
       );
     } catch (err: any) {
@@ -273,7 +336,9 @@ program
   .option("--auto-anchor <on|off>", "커밋 시 조건 충족하면 자동으로 anchor를 실행할지")
   .option("--every-n-commits <n>", "마지막 앵커 이후 이만큼 커밋이 쌓이면 자동 앵커링", Number)
   .option("--max-age-hours <n>", "마지막 앵커 이후 이만큼 시간이 지나면 자동 앵커링", Number)
-  .option("--tsa <url>", "자동 앵커링에 쓸 TSA URL")
+  .option("--tsa <url>", "앵커링에 먼저 쓸 TSA URL")
+  .option("--fallback-tsa <urls>", "먼저 쓸 TSA가 실패하면 차례로 시도할 TSA 목록(쉼표 구분, 빈 값이면 대체 없음)")
+  .option("--require-approval-signature <on|off>", "켜면 SSH 서명 없는 승인은 기록하지 않고, verify도 서명 없는 승인을 실패로 본다")
   .action((opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
     const configPath = join(vsDir(repoRoot), "config.json");
@@ -298,6 +363,21 @@ program
     }
     if (opts.tsa !== undefined) {
       config.autoAnchor.tsaUrl = opts.tsa;
+      changed = true;
+    }
+    if (opts.fallbackTsa !== undefined) {
+      config.autoAnchor.fallbackTsaUrls = String(opts.fallbackTsa)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      changed = true;
+    }
+    if (opts.requireApprovalSignature !== undefined) {
+      if (opts.requireApprovalSignature !== "on" && opts.requireApprovalSignature !== "off") {
+        console.error("--require-approval-signature는 on 또는 off만 됩니다.");
+        process.exit(1);
+      }
+      config.approval.requireSignature = opts.requireApprovalSignature === "on";
       changed = true;
     }
 
@@ -341,7 +421,7 @@ program
 
 program
   .command("scan")
-  .description("고정 룰셋(rulesets/ko-baseline-v1.yaml)으로 저장소를 검사하고 발견사항을 원장에 남긴다")
+  .description("고정 룰셋(rulesets/ko-baseline-v2.yaml)으로 저장소를 검사하고 발견사항을 원장에 남긴다")
   .option("--all", "변경 파일이 아니라 저장소 전체를 검사한다 (기본: HEAD 커밋에서 바뀐 파일만 증분 검사)")
   .action((opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
@@ -458,6 +538,14 @@ program
     // 서명 키가 설정돼 있으면 서명한다. 실패하면 승인 자체를 멈춘다 — 서명하려던
     // 승인이 조용히 미서명으로 남으면 "서명된 줄 알았다"가 된다.
     const signingKey = resolveSigningKey(repoRoot, opts.signKey);
+    if (!signingKey && requireSigned(repoRoot, false)) {
+      findingsStore.close();
+      console.error(
+        "이 저장소는 승인 서명이 필수입니다(config approval.requireSignature) — " +
+          "'--sign-key <SSH 개인키 경로>'를 주거나 git 커밋 서명 설정(gpg.format=ssh, user.signingkey)을 해주세요."
+      );
+      process.exit(1);
+    }
     let signature: ApprovalSignature | undefined;
     if (signingKey) {
       try {
@@ -519,18 +607,20 @@ program
   .description("지금까지 쌓인 실제 원장·발견사항으로 감독 리포트를 생성한다")
   .option(
     "-o, --output <path>",
-    "출력 파일 경로. 확장자가 .html이면 인쇄용 HTML(브라우저에서 PDF로 저장 가능)로 만든다",
+    "출력 파일 경로. 확장자가 .html이면 인쇄용 HTML, .pdf면 PDF(PC의 Edge/Chrome으로 변환), 그 외는 마크다운",
     "vibe-supervisor-report.md"
   )
   .option("--tsa-ca <pem>", "TSA 신뢰 루트 인증서(PEM). 주면 앵커 검증에 인증서 체인까지 포함한다")
   .option("--since <commit>", "기록 완전성 검사 기준 커밋(포함). 생략하면 원장에 기록된 가장 오래된 커밋부터 본다")
   .option("--allowed-signers <file>", "승인자 SSH 키 목록. 주면 승인 서명이 본인 키인지까지 확인해 표기한다")
+  .option("--require-signed-approvals", "서명 없이 기록된 승인을 정책 위반으로 표기한다 (config의 approval.requireSignature가 켜져 있으면 자동 적용)")
   .action(async (opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
     requireLedger(repoRoot);
     const audit = await runAudit(repoRoot, readTrustedPem(opts.tsaCa), {
       since: opts.since,
       allowedSignersFile: resolveAllowedSigners(repoRoot, opts.allowedSigners),
+      requireSignedApprovals: requireSigned(repoRoot, opts.requireSignedApprovals),
     });
 
     const repoName = (() => {
@@ -563,14 +653,23 @@ program
         repoName,
         periodStart: timestamps[0]?.slice(0, 10) ?? "-",
         periodEnd: timestamps[timestamps.length - 1]?.slice(0, 10) ?? "-",
-        ruleset: { version: "ko-baseline-v1", hash: rulesetHash },
+        ruleset: { version: rulesetVersionOf(RULESET_PATH), hash: rulesetHash },
         findings: audit.findings,
         isSample: false,
       },
       audit
     );
 
-    writeFileSync(opts.output, /\.html?$/i.test(opts.output) ? renderReportHtml(report) : report);
+    if (/\.pdf$/i.test(opts.output)) {
+      try {
+        htmlToPdf(renderReportHtml(report), opts.output);
+      } catch (err: any) {
+        console.error(`PDF 생성 실패: ${err.message}`);
+        process.exit(1);
+      }
+    } else {
+      writeFileSync(opts.output, /\.html?$/i.test(opts.output) ? renderReportHtml(report) : report);
+    }
     console.log(
       `[vibe-supervisor] 리포트 생성 완료: ${opts.output} ` +
         `(실데이터 — 원장 ${audit.entries.length}건, 발견사항 ${audit.findings.length}건, 검증 ${audit.ok ? "통과" : "실패 항목 있음"})`
