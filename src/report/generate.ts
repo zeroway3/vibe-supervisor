@@ -5,6 +5,7 @@ import { rescanEvidence, type RescanEvidence } from "../ledger/rescan.js";
 import type { CompletenessResult } from "../ledger/completeness.js";
 import { DECISION_LABEL, type ReportInput, type Finding } from "./types.js";
 import type { ApprovalSignatureSummary } from "../signing/approval.js";
+import type { ReviewStatus } from "../review/status.js";
 
 /** 리포트에 필요한 검증 결과. CLI는 audit.ts의 AuditResult를 그대로 넘기고,
  * 샘플(demo.ts)은 가짜 값을 채워 넘긴다. */
@@ -17,6 +18,7 @@ export interface ReportAudit {
   completeness?: CompletenessResult;
   /** 샘플 리포트(demo.ts)는 생략할 수 있다 — 생략하면 승인 서명 항목을 "기록 없음"으로 표기. */
   approvalSignatures?: ApprovalSignatureSummary;
+  reviews?: ReviewStatus;
 }
 
 /** 기록 완전성 요약 — 표의 한 줄 라벨과 6장 상세. */
@@ -306,6 +308,14 @@ export function generateReport(input: ReportInput, audit: ReportAudit): string {
   const anchors = anchorSummary(audit.anchorChecks);
   const completeness = completenessSummary(audit.completeness);
   const approvalSigs = approvalSignatureSummary(audit.approvalSignatures);
+  const reviews = audit.reviews;
+  const reviewLabel = !reviews
+    ? "— (확인하지 않음)"
+    : reviews.aiCommits === 0
+      ? "— AI 커밋 없음"
+      : reviews.unreviewed.length === 0
+        ? `✅ AI 커밋 ${reviews.aiCommits}건 모두 검토 승인`
+        : `⚠ 미검토 AI 커밋 ${reviews.unreviewed.length}건 / ${reviews.aiCommits}건`;
   const cc = audit.crossCheck;
   const scans = audit.entries.filter((e) => e.eventType === "detected").length;
   const approvals = audit.entries.filter((e) => e.payload?.kind === "approved").length;
@@ -338,10 +348,13 @@ ${warningBlock}
 | 외부 타임스탬프 앵커 | ${anchors.label} |
 | 기록 완전성 (git 이력 대조) | ${completeness.label} |
 | 승인 행위 서명 (SSH) | ${approvalSigs.label} |
+| AI 커밋 사람 검토 | ${reviewLabel} |
 
 ## 요약
 
-- 기간 중 커밋 **${origin.total}건** 기록, 그중 AI 관여가 확인·추정된 커밋 **${origin.confirmed + origin.estimated}건**
+- 기간 중 커밋 **${origin.total}건** 기록, 그중 AI 관여가 확인·추정된 커밋 **${origin.confirmed + origin.estimated}건**${
+    reviews && reviews.unreviewed.length > 0 ? ` — **미검토 AI 커밋 ${reviews.unreviewed.length}건**` : ""
+  }
 - 커밋 시점 보안 검사 **${scans}회**, 발견사항 **${findings.length}건**
 - 처리 완료 **${findings.length - unapproved.length}건** (조치 완료 ${fixedCount} · 승인 ${acceptedCount} · 예외 ${exceptions.length}), **미승인 ${unapproved.length}건**${aiUnapproved.length > 0 ? ` — 그중 AI 생성 커밋에서 나온 항목 ${aiUnapproved.length}건` : ""}
 - 처리 행위 ${approvals}건이 모두 처리 시점에 원장에 기록됨 (사후 작성 문서가 아님)
@@ -399,6 +412,23 @@ ${origin.tools.size > 0 ? `도구별: ${[...origin.tools].map(([t, n]) => `${t} 
 ${origin.avgRatio !== null ? `선언된 AI 생성 비율 평균: ${(origin.avgRatio * 100).toFixed(0)}% (선언 ${origin.ratioSamples}건 기준)` : ""}
 
 ${origin.signatureKnown > 0 ? `커밋 서명(GPG/SSH): ${origin.signed}/${origin.signatureKnown}건이 서명됨 (${pct(origin.signed, origin.signatureKnown)}). \`actor\`(git 이메일)는 누구나 임의로 설정할 수 있어 신원 근거로는 약합니다 — 서명된 커밋만 "이 키 소유자가 작성"이라는 더 강한 근거를 갖습니다.` : ""}
+
+${
+  reviews && reviews.unreviewed.length > 0
+    ? `**⚠ 미검토 AI 커밋 ${reviews.unreviewed.length}건** — \`review <커밋> --decision approved\`로 사람 검토를 남기기 전까지는 "누가 확인했는가"가 비어 있습니다.\n\n` +
+      reviews.unreviewed
+        .slice(0, 30)
+        .map(
+          (u) =>
+            `- \`${u.commitHash.slice(0, 8)}\` ${u.originConfidence}${u.aiTool ? ` (${u.aiTool})` : ""} — ${
+              u.lastDecision ? `마지막 결정: ${u.lastDecision}` : "검토 기록 없음"
+            }`
+        )
+        .join("\n")
+    : reviews && reviews.aiCommits > 0
+      ? `AI 커밋 ${reviews.aiCommits}건은 모두 사람 검토(approved)가 기록되어 있습니다.`
+      : ""
+}
 
 > 도구가 판단하지 못한 부분("미상")을 숨기지 않고 그대로 표기합니다 — 정확도를
 > 과장하지 않는 것이 증빙 자료로서는 더 신뢰할 수 있다는 판단입니다.
@@ -473,7 +503,19 @@ ${audit.entries
         ? `검사 — 발견 ${p.findings.length}건`
         : p?.kind === "approved"
           ? `발견사항 #${p.findingId} ${DECISION_LABEL[p.decision]}`
-          : `${e.originConfidence}${e.aiTool ? `(${e.aiTool})` : ""}, 파일 ${e.fileHashes.length}개`;
+          : p?.kind === "reviewed"
+            ? `검토 ${p.decision}${p.note ? ` (${p.note})` : ""}`
+            : p?.kind === "prompt_checked" || p?.kind === "prompt_blocked"
+              ? `프롬프트 ${p.decision} hash=${p.promptHash.slice(0, 12)}…`
+              : p?.kind === "tool_blocked"
+                ? `도구 ${p.decision} ${p.toolName}`
+                : p?.kind === "ai_edit"
+                  ? `AI 편집 ${p.path}`
+                  : p?.kind === "session_summary"
+                    ? `세션 요약 편집 ${p.aiEdits}건`
+                    : p?.kind === "prompt_exception"
+                      ? `프롬프트 예외 hash=${p.promptHash.slice(0, 12)}…`
+                      : `${e.originConfidence}${e.aiTool ? `(${e.aiTool})` : ""}, 파일 ${e.fileHashes.length}개`;
     return `| ${e.id} | ${e.eventType} | ${e.commitHash.slice(0, 8)} | ${shortTime(e.timestamp)} | ${cell(e.actor)} | ${what} | \`${e.hash.slice(0, 16)}…\` |`;
   })
   .join("\n")}

@@ -8,6 +8,7 @@ import { checkAnchors, type AnchorCheck } from "./timestamp/check.js";
 import { auditCompleteness, type CompletenessResult } from "./ledger/completeness.js";
 import type { LedgerEntry } from "./ledger/types.js";
 import { checkLedgerApprovals, type ApprovalSignatureSummary } from "./signing/approval.js";
+import { reviewStatus, type ReviewStatus } from "./review/status.js";
 
 /** verify와 report가 같은 판정을 쓰도록 한 곳에서 계산한다. */
 export interface AuditResult {
@@ -20,6 +21,8 @@ export interface AuditResult {
   approvalSignatures: ApprovalSignatureSummary;
   /** git 이력 대비 기록 누락 여부 (ledger/completeness.ts) */
   completeness: CompletenessResult;
+  /** AI 관여 커밋의 사람 검토 현황. 미검토는 verify를 실패시키지 않고 경고로 드러낸다. */
+  reviews: ReviewStatus;
   /** 체인·발견사항 대조·앵커·완전성·승인 서명이 모두 통과했는가 (앵커가 0건이면 앵커는 통과로
    * 본다 — 대신 리포트에 "없음"이 따로 드러난다). 완전성은 "기록이 없는 일반 커밋"만
    * 실패로 보고, 병합 커밋·검사 누락·이력 변경은 경고로 따로 드러낸다. 승인 서명은
@@ -61,6 +64,7 @@ export async function runAudit(repoRoot: string, trustedPem?: string, opts: Audi
 
   const completeness = auditCompleteness(repoRoot, entries, opts.since);
   const approvalSignatures = checkLedgerApprovals(entries, opts.allowedSignersFile, Boolean(opts.requireSignedApprovals));
+  const reviews = reviewStatus(entries);
 
   const ok =
     integrity.ok &&
@@ -69,5 +73,5 @@ export async function runAudit(repoRoot: string, trustedPem?: string, opts: Audi
     completeness.missing.length === 0 &&
     approvalSignatures.failed.length === 0 &&
     !(approvalSignatures.signatureRequired && approvalSignatures.unsigned > 0);
-  return { entries, integrity, findings, crossCheck, anchorChecks, approvalSignatures, completeness, ok };
+  return { entries, integrity, findings, crossCheck, anchorChecks, approvalSignatures, completeness, reviews, ok };
 }

@@ -132,7 +132,8 @@ AI 생성 코드에 대한 감독 계층. 탐지 정확도로 경쟁하지 않�
 - `docs/meeting-guide.md`: 보안담당자·심사원 미팅 질문지, 시연 순서, 남길 것, 예상 반론.
 
 **테스트**: `npm test` — 원장 payload 변조, 구버전 원장 호환, 발견사항 DB 변조·삭제·삽입, 트레일러 판정,
-기록 완전성(누락·병합·이력 변경·검사 누락, 실제 git 저장소 대조), 승인 서명.
+기록 완전성(누락·병합·이력 변경·검사 누락, 실제 git 저장소 대조), 승인 서명, 커밋 검토,
+Claude Code 훅(프롬프트·도구 차단, settings 병합, prepare-commit-msg 트레일러).
 
 **변조 검출률 실측 (사업계획서 [표 8])**: `test/tamper-property.test.ts`가 fast-check로 무작위
 레코드·컬럼·값을 골라 SQLite 파일을 직접 고친다. 기본 200회, `VS_TAMPER_RUNS=1000 npm test`로
@@ -161,9 +162,34 @@ AI 생성 코드에 대한 감독 계층. 탐지 정확도로 경쟁하지 않�
   첫 커밋부터 바로 앵커링되는 문제가 있었다 — 재현 테스트로 확인 후, 앵커가 없을 땐
   원장의 첫 기록 시각을 기준 시각으로 쓰도록 고쳤다.
 
-아직 안 만든 것(다음 단계): IDE 확장 이벤트 캡처(조사해보니 Copilot은 외부 확장에 수락
-이벤트를 공식 API로 안 열어줘서 완전한 구현이 어려움 — 지금 있는 커밋 트레일러 방식이
-더 안정적인 1차 신호), 편집 패턴 분석,
+**커밋 검토 (`review`)**
+- `review <커밋> --decision approved|rejected|pending [--note]`로 커밋 단위 사람 검토를
+  `reviewed` 이벤트로 원장에 남긴다. 발견사항 `approve`와는 별개다 — 전자는 "이 커밋의 AI 코드를
+  누가 확인했는가", 후자는 "이 탐지 항목을 어떻게 처리했는가".
+- `verify`와 리포트는 AI 관여가 확인·추정된 커밋 중 검토 승인이 없는 건을 **미검토 AI 커밋**으로
+  따로 보여 준다. 미검토는 해시 체인 실패가 아니라 확인이 필요한 경고다.
+- `review-log -o review-log.md` / `review-log -o review-log.csv`로 팀 감사용 검토 기록을 내보낸다.
+
+**Claude Code 훅·가드레일**
+- `claude-hooks install [--mode block|warn]`이 `.claude/settings.json`에 UserPromptSubmit·
+  PreToolUse·PostToolUse·Stop 훅을 **기존 사용자 설정·훅을 보존한 채** 병합한다. 다시 실행해도
+  중복되지 않는다. `status` / `uninstall`로 확인·제거한다. 기본 모드는 `block`이며
+  `config --claude-hooks-mode warn`으로 바꿀 수 있다.
+- 훅 핸들러(`vibe-supervisor hook …`)는 stdin의 Claude Code JSON만 읽고 네트워크를 쓰지 않는다.
+  - `UserPromptSubmit`: API 키·토큰, 개인키, 한국 주민번호·전화번호·이메일, 대외비 표지를 검사한다.
+    차단 시 원장에는 `prompt_blocked`(프롬프트 SHA-256·규칙 ID·결정)만 남기고 **원문·비밀값은 넣지 않는다**.
+    예외가 필요하면 차단 메시지에 나온 해시로 `prompt-exception <hash> --note "사유"`.
+  - `PreToolUse`: `.env`·`.pem`·`.key` 등 민감 파일 읽기/쓰기와 `git push --force`, `rm -rf /`,
+    `git reset --hard` 같은 파괴적 명령을 막는다. `rm -rf /`는 끝 슬래시에서도 잡히도록 `\b`에
+    기대지 않는다. 원장에는 `tool_blocked`(도구명·규칙 ID·대상 해시)만 남긴다.
+  - `PostToolUse` (`Edit`/`Write`/`MultiEdit`): `ai_edit`에 파일 경로와 내용 SHA-256을 남긴다.
+  - `Stop`: 세션 요약(`session_summary`)을 남긴다.
+- `install`이 `prepare-commit-msg` 훅도 설치한다. 스테이징된 파일이 세션의 `ai_edit` 경로·해시와
+  같으면 커밋 메시지에 `AI-Generated: claude-code`를 붙여, 출처를 추정에서 **확정**으로 올린다.
+
+**요구 환경**: Node.js 20 이상 (`package.json` `engines`). `better-sqlite3` 네이티브 애드온이 필요하다.
+
+아직 안 만든 것(다음 단계): Copilot 등 IDE 확장의 공식 수락 이벤트 API,
 승인자 신원의 SSO 연동(지금은 SSH 서명 + 허용 서명자 목록까지 — 그 목록의 관리 책임은 조직에 있다),
 발견사항의 심각도·메시지까지 원장에 고정하기,
 팀 단위 원장 통합과 서버/CI 측 완전성 검사.
@@ -208,4 +234,13 @@ node /path/to/vibe-supervisor/dist/cli/index.js anchor
 
 # 매 커밋 뒤 조건 충족 시 자동으로 anchor까지 실행 (기본 off)
 node /path/to/vibe-supervisor/dist/cli/index.js config --auto-anchor on --every-n-commits 10 --max-age-hours 24
+
+# Claude Code 가드레일 훅 설치 (기존 .claude/settings.json 훅은 유지)
+node /path/to/vibe-supervisor/dist/cli/index.js claude-hooks install --mode block
+node /path/to/vibe-supervisor/dist/cli/index.js claude-hooks status
+
+# 커밋 검토와 검토 기록 내보내기
+node /path/to/vibe-supervisor/dist/cli/index.js review HEAD --decision approved --note "로직 확인"
+node /path/to/vibe-supervisor/dist/cli/index.js review-log -o review-log.md
+node /path/to/vibe-supervisor/dist/cli/index.js review-log -o review-log.csv
 ```

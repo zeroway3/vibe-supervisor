@@ -4,6 +4,9 @@
   "description": "AI 생성 코드에 대한 감독 계층 — 출처 추적과 변조 불가능한 감독 원장(Supervision Ledger)을 생성하는 로컬 git 훅 도구",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "bin": {
     "vibe-supervisor": "./dist/cli/index.js"
   },

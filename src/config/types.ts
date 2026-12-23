@@ -16,6 +16,10 @@ export interface VsConfig {
     /** 켜면 approve가 SSH 서명 없이는 기록하지 않고, verify도 서명 없는 승인을 실패로 본다. */
     requireSignature: boolean;
   };
+  claudeHooks: {
+    /** block: 고신뢰 비밀·파괴적 명령을 막고, warn: 기록만 하고 통과시킨다. */
+    mode: "block" | "warn";
+  };
 }
 
 export const DEFAULT_CONFIG: VsConfig = {
@@ -29,6 +33,9 @@ export const DEFAULT_CONFIG: VsConfig = {
   },
   approval: {
     requireSignature: false,
+  },
+  claudeHooks: {
+    mode: "block",
   },
 };
 

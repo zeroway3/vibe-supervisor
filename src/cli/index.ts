@@ -21,9 +21,30 @@ import { resolveAllowedSigners, resolveSigningKey, signApproval, type ApprovalSi
 import { DECISION_LABEL, type FindingDecision } from "../report/types.js";
 import { loadConfig, saveConfig } from "../config/store.js";
 import type { CompletenessResult } from "../ledger/completeness.js";
+import type { LedgerEntry } from "../ledger/types.js";
+import { formatReviewResult, ReviewError, runReviewCommand } from "../review/cli.js";
+import { renderReviewLogCsv, renderReviewLogMarkdown } from "../review/export.js";
+import {
+  handlePostToolUse,
+  handlePreToolUse,
+  handleStop,
+  handleUserPromptSubmit,
+  parseHookInput,
+  readStdin,
+  recordPromptException,
+} from "../claude/runtime.js";
+import {
+  installClaudeHooks,
+  installedEvents,
+  loadSettings,
+  uninstallClaudeHooks,
+} from "../claude/settings.js";
+import type { ReviewStatus } from "../review/status.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const HOOK_SCRIPT = join(__dirname, "..", "hooks", "post-commit.js");
+const PREPARE_HOOK_SCRIPT = join(__dirname, "..", "hooks", "prepare-commit-msg.js");
+const CLI_SCRIPT = join(__dirname, "index.js");
 // 패키지 루트 기준 고정 룰셋 — repo 어디서 vibe-supervisor를 실행해도 항상
 // 같은 룰 파일을 쓴다(재현성의 전제조건).
 const RULESET_PATH = join(__dirname, "..", "..", "rulesets", "ko-baseline-v2.yaml");
@@ -61,16 +82,61 @@ function requireSigned(repoRoot: string, flag: boolean | undefined): boolean {
   return Boolean(flag) || loadConfig(join(vsDir(repoRoot), "config.json")).approval.requireSignature;
 }
 
+function logDetail(e: LedgerEntry): string {
+  const p = e.payload;
+  if (p?.kind === "detected") return `탐지 ${p.findings.length}건`;
+  if (p?.kind === "approved") return `발견사항 #${p.findingId} ${DECISION_LABEL[p.decision]}`;
+  if (p?.kind === "reviewed") return `검토 ${p.decision}${p.note ? ` (${p.note})` : ""}`;
+  if (p?.kind === "prompt_checked" || p?.kind === "prompt_blocked") {
+    return `프롬프트 ${p.decision} 규칙 ${p.ruleIds.join(",") || "-"} hash=${p.promptHash.slice(0, 12)}…`;
+  }
+  if (p?.kind === "tool_blocked") return `도구 ${p.decision} ${p.toolName} 규칙 ${p.ruleIds.join(",")}`;
+  if (p?.kind === "ai_edit") return `AI 편집 ${p.path} hash=${p.contentHash.slice(0, 12)}…`;
+  if (p?.kind === "session_summary") {
+    return `세션 요약 검사 ${p.promptChecked} 차단 ${p.promptBlocked} 도구차단 ${p.toolBlocked} 편집 ${p.aiEdits}`;
+  }
+  if (p?.kind === "prompt_exception") return `프롬프트 예외 hash=${p.promptHash.slice(0, 12)}…`;
+  const ratio = p?.kind === "generated" && p.aiRatio !== null ? `, ratio=${p.aiRatio}` : "";
+  return `${e.originConfidence}${e.aiTool ? `(${e.aiTool}${ratio})` : ""}  파일 ${e.fileHashes.length}개`;
+}
+
+function printReviews(r: ReviewStatus) {
+  if (r.aiCommits === 0) {
+    console.log("[6/6] (참고) AI 관여가 확인·추정된 커밋이 없습니다.");
+    return;
+  }
+  if (r.unreviewed.length === 0) {
+    console.log(`[6/6] AI 커밋 검토 OK — ${r.aiCommits}건 모두 사람 검토(approved)가 기록됨.`);
+    return;
+  }
+  console.log(
+    `[6/6] ⚠ 미검토 AI 커밋 ${r.unreviewed.length}건 / AI 커밋 ${r.aiCommits}건 — ` +
+      `'vibe-supervisor review <커밋> --decision approved|rejected|pending'으로 기록하세요.`
+  );
+  for (const u of r.unreviewed.slice(0, 20)) {
+    const last = u.lastDecision ? `마지막 결정: ${u.lastDecision}` : "검토 기록 없음";
+    console.log(`      ${short(u.commitHash)}  ${u.originConfidence}${u.aiTool ? `(${u.aiTool})` : ""}  ${last}`);
+  }
+  if (r.unreviewed.length > 20) console.log(`      … 외 ${r.unreviewed.length - 20}건`);
+}
+
+function resolveCliJs(): string {
+  if (CLI_SCRIPT.endsWith(".js") && existsSync(CLI_SCRIPT)) return CLI_SCRIPT;
+  const dist = join(__dirname, "..", "..", "dist", "cli", "index.js");
+  if (existsSync(dist)) return dist;
+  return CLI_SCRIPT;
+}
+
 function printCompleteness(c: CompletenessResult) {
   if (c.baseline === null) {
-    console.log("[4/5] (참고) 현재 브랜치 이력에 원장에 기록된 커밋이 없어 기록 누락을 확인할 범위가 없습니다.");
+    console.log("[4/6] (참고) 현재 브랜치 이력에 원장에 기록된 커밋이 없어 기록 누락을 확인할 범위가 없습니다.");
   } else if (c.missing.length === 0) {
     console.log(
-      `[4/5] 기록 완전성 OK — 기준 커밋 ${short(c.baseline)} 이후 일반 커밋 ${c.checked}건이 모두 원장에 기록됨.`
+      `[4/6] 기록 완전성 OK — 기준 커밋 ${short(c.baseline)} 이후 일반 커밋 ${c.checked}건이 모두 원장에 기록됨.`
     );
   } else {
     console.error(
-      `[4/5] 원장에 기록되지 않은 커밋 ${c.missing.length}건 (기준 ${short(c.baseline)} 이후 ${c.checked}건 중) — ` +
+      `[4/6] 원장에 기록되지 않은 커밋 ${c.missing.length}건 (기준 ${short(c.baseline)} 이후 ${c.checked}건 중) — ` +
         `훅이 없는 곳에서 만들었거나 훅을 우회한 커밋입니다:`
     );
     for (const m of c.missing.slice(0, 20)) {
@@ -116,7 +182,7 @@ program.name("vibe-supervisor").description(
 
 program
   .command("install")
-  .description("현재 저장소에 post-commit(커밋 기록)·post-merge(병합 커밋 기록) 훅을 연결한다")
+  .description("현재 저장소에 post-commit·post-merge·prepare-commit-msg 훅을 연결한다")
   .option("--auto-anchor", "설치하면서 자동 앵커링(커밋 N건/N시간마다 TSA 등록)도 켠다")
   .action((opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
@@ -125,16 +191,18 @@ program
     if (!existsSync(hooksDir)) mkdirSync(hooksDir, { recursive: true });
     // Windows 경로의 역슬래시는 sh에서 이스케이프로 읽히므로 슬래시로 바꾼다.
     const script = HOOK_SCRIPT.replace(/\\/g, "/");
-    const hooks: Array<{ name: string; body: string }> = [
-      { name: "post-commit", body: `#!/bin/sh\nnode "${script}"\n` },
-      { name: "post-merge", body: `#!/bin/sh\nnode "${script}" --merge\n` },
+    const prepare = PREPARE_HOOK_SCRIPT.replace(/\\/g, "/");
+    const hooks: Array<{ name: string; body: string; marker: string }> = [
+      { name: "post-commit", body: `#!/bin/sh\nnode "${script}"\n`, marker: script },
+      { name: "post-merge", body: `#!/bin/sh\nnode "${script}" --merge\n`, marker: script },
+      { name: "prepare-commit-msg", body: `#!/bin/sh\nnode "${prepare}" "$1" "$2" "$3"\n`, marker: prepare },
     ];
 
     let conflict = false;
     for (const h of hooks) {
       const hookPath = join(hooksDir, h.name);
       if (existsSync(hookPath)) {
-        if (readFileSync(hookPath, "utf-8").includes(script)) {
+        if (readFileSync(hookPath, "utf-8").includes(h.marker)) {
           console.log(`${h.name} 훅은 이미 설치돼 있습니다: ${hookPath}`);
         } else {
           conflict = true;
@@ -189,20 +257,20 @@ program
 
     // 1) 해시 체인
     if (audit.integrity.ok) {
-      console.log(`[1/5] 체인 무결성 OK — 원장 ${audit.entries.length}건, 변조 흔적 없음.`);
+      console.log(`[1/6] 체인 무결성 OK — 원장 ${audit.entries.length}건, 변조 흔적 없음.`);
     } else {
-      console.error(`[1/5] 체인 깨짐 — id=${audit.integrity.brokenAtId} 이후 기록이 원래 해시와 안 맞습니다.`);
+      console.error(`[1/6] 체인 깨짐 — id=${audit.integrity.brokenAtId} 이후 기록이 원래 해시와 안 맞습니다.`);
     }
 
     // 2) findings.db는 체인 밖이라, 체인에 고정된 탐지·승인 기록과 대조한다.
     const cc = audit.crossCheck;
     if (cc.issues.length === 0) {
       console.log(
-        `[2/5] 발견사항·승인 대조 OK — ${cc.verified}건 원장과 일치` +
+        `[2/6] 발견사항·승인 대조 OK — ${cc.verified}건 원장과 일치` +
           `${cc.unverifiable > 0 ? ` (구버전 기록 ${cc.unverifiable}건은 대조 근거 없음)` : ""}.`
       );
     } else {
-      console.error(`[2/5] 발견사항·승인 기록 불일치 ${cc.issues.length}건:`);
+      console.error(`[2/6] 발견사항·승인 기록 불일치 ${cc.issues.length}건:`);
       for (const i of cc.issues) console.error(`  - 발견사항 #${i.findingId}: ${i.message}`);
     }
 
@@ -211,12 +279,12 @@ program
     // 짚은 구멍) 체인은 내부적으로 일관돼도 여기서 걸린다. anchors.db까지
     // 같이 고쳐도 TSA 서명은 다시 만들 수 없어서 걸린다.
     if (audit.anchorChecks.length === 0) {
-      console.log("[3/5] (참고) 외부 타임스탬프 앵커가 아직 없습니다 — 'vibe-supervisor anchor'로 추가할 수 있습니다.");
+      console.log("[3/6] (참고) 외부 타임스탬프 앵커가 아직 없습니다 — 'vibe-supervisor anchor'로 추가할 수 있습니다.");
     } else {
       for (const a of audit.anchorChecks) {
         if (a.token.ok) continue;
         console.error(
-          `[3/5] 앵커 #${a.anchor.id} 실패 — 원장 #${a.anchor.ledgerEntryId}: ${a.token.message} ` +
+          `[3/6] 앵커 #${a.anchor.id} 실패 — 원장 #${a.anchor.ledgerEntryId}: ${a.token.message} ` +
             `이 시점 이전 기록이 나중에 다시 생성됐거나 앵커가 조작됐을 가능성이 있습니다.`
         );
       }
@@ -224,7 +292,7 @@ program
       if (passed.length === audit.anchorChecks.length) {
         const latest = passed[passed.length - 1].token;
         console.log(
-          `[3/5] 외부 타임스탬프 앵커 ${passed.length}건 서명·해시 모두 일치 — ` +
+          `[3/6] 외부 타임스탬프 앵커 ${passed.length}건 서명·해시 모두 일치 — ` +
             `가장 최근 앵커(${latest.genTime}, 서명자 ${latest.signer}) 시점까지는 소급 재생성되지 않았음을 확인.`
         );
         if (!latest.chainChecked) {
@@ -241,15 +309,15 @@ program
     // actor의 키 소유자가 만들었다"를 보탠다. 서명 없는 승인은 실패가 아니라 비율로 알린다.
     const sigs = audit.approvalSignatures;
     if (sigs.total === 0) {
-      console.log("[5/5] (참고) 승인 기록이 아직 없습니다.");
+      console.log("[5/6] (참고) 승인 기록이 아직 없습니다.");
     } else {
       for (const f of sigs.failed) {
-        console.error(`[5/5] 승인 서명 실패 — 원장 #${f.entryId} (발견사항 #${f.findingId}, ${f.actor}): ${f.check!.message}`);
+        console.error(`[5/6] 승인 서명 실패 — 원장 #${f.entryId} (발견사항 #${f.findingId}, ${f.actor}): ${f.check!.message}`);
       }
       if (sigs.signatureRequired && sigs.unsigned > 0) {
         const unsignedIds = sigs.checks.filter((c) => !c.check).map((c) => `#${c.entryId}`);
         console.error(
-          `[5/5] 서명 필수 정책 위반 — 서명 없이 기록된 승인 ${sigs.unsigned}건 (원장 ${unsignedIds.slice(0, 10).join(", ")}` +
+          `[5/6] 서명 필수 정책 위반 — 서명 없이 기록된 승인 ${sigs.unsigned}건 (원장 ${unsignedIds.slice(0, 10).join(", ")}` +
             `${unsignedIds.length > 10 ? " …" : ""}).`
         );
       }
@@ -258,11 +326,13 @@ program
           ? `그중 ${sigs.trusted}건은 허용 서명자 목록의 본인 키로 확인`
           : "키 소유자 확인은 안 함 — '--allowed-signers <파일>'로 확인할 수 있습니다";
         console.log(
-          `[5/5] 승인 서명 — ${sigs.total}건 중 ${sigs.good}건 서명 유효 (${trust})` +
+          `[5/6] 승인 서명 — ${sigs.total}건 중 ${sigs.good}건 서명 유효 (${trust})` +
             `${sigs.unsigned > 0 ? `, ${sigs.unsigned}건은 서명 없이 기록됨(이메일 자기신고)` : ""}.`
         );
       }
     }
+
+    printReviews(audit.reviews);
 
     if (!audit.ok) process.exit(1);
   });
@@ -339,6 +409,7 @@ program
   .option("--tsa <url>", "앵커링에 먼저 쓸 TSA URL")
   .option("--fallback-tsa <urls>", "먼저 쓸 TSA가 실패하면 차례로 시도할 TSA 목록(쉼표 구분, 빈 값이면 대체 없음)")
   .option("--require-approval-signature <on|off>", "켜면 SSH 서명 없는 승인은 기록하지 않고, verify도 서명 없는 승인을 실패로 본다")
+  .option("--claude-hooks-mode <block|warn>", "Claude Code 가드레일 모드 (기본 block)")
   .action((opts) => {
     const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
     const configPath = join(vsDir(repoRoot), "config.json");
@@ -380,6 +451,14 @@ program
       config.approval.requireSignature = opts.requireApprovalSignature === "on";
       changed = true;
     }
+    if (opts.claudeHooksMode !== undefined) {
+      if (opts.claudeHooksMode !== "block" && opts.claudeHooksMode !== "warn") {
+        console.error("--claude-hooks-mode는 block 또는 warn만 됩니다.");
+        process.exit(1);
+      }
+      config.claudeHooks.mode = opts.claudeHooksMode;
+      changed = true;
+    }
 
     if (changed) {
       saveConfig(configPath, config);
@@ -406,15 +485,8 @@ program
     ledger.close();
 
     for (const e of entries.slice().reverse()) {
-      const p = e.payload;
-      const detail =
-        p?.kind === "detected"
-          ? `탐지 ${p.findings.length}건`
-          : p?.kind === "approved"
-            ? `발견사항 #${p.findingId} ${DECISION_LABEL[p.decision]}`
-            : `${e.originConfidence}${e.aiTool ? `(${e.aiTool}${p?.kind === "generated" && p.aiRatio !== null ? `, ratio=${p.aiRatio}` : ""})` : ""}  파일 ${e.fileHashes.length}개`;
       console.log(
-        `#${e.id}  ${e.timestamp}  ${e.eventType.padEnd(9)} ${e.commitHash.slice(0, 8)}  ${e.actor}  ${detail}  hash=${e.hash.slice(0, 12)}…`
+        `#${e.id}  ${e.timestamp}  ${e.eventType.padEnd(16)} ${e.commitHash.slice(0, 8)}  ${e.actor}  ${logDetail(e)}  hash=${e.hash.slice(0, 12)}…`
       );
     }
   });
@@ -674,6 +746,134 @@ program
       `[vibe-supervisor] 리포트 생성 완료: ${opts.output} ` +
         `(실데이터 — 원장 ${audit.entries.length}건, 발견사항 ${audit.findings.length}건, 검증 ${audit.ok ? "통과" : "실패 항목 있음"})`
     );
+  });
+
+program
+  .command("review <commit>")
+  .description("커밋의 AI 생성 코드에 대한 사람 검토(승인·반려·보류)를 원장에 기록한다")
+  .requiredOption("--decision <decision>", "approved | rejected | pending")
+  .option("--note <text>", "검토 사유")
+  .action((commit, opts) => {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
+    requireLedger(repoRoot);
+    try {
+      const entry = runReviewCommand({
+        repoRoot,
+        commit,
+        decision: opts.decision,
+        note: opts.note,
+      });
+      console.log(formatReviewResult(entry));
+    } catch (e) {
+      if (e instanceof ReviewError) {
+        console.error(e.message);
+        process.exit(1);
+      }
+      throw e;
+    }
+  });
+
+program
+  .command("review-log")
+  .description("커밋별 AI 출처와 사람 검토 결정을 마크다운 또는 CSV로 내보낸다")
+  .option("-o, --output <path>", "출력 파일. 확장자가 .csv면 CSV, 그 외는 마크다운", "vibe-supervisor-review-log.md")
+  .action((opts) => {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
+    const ledger = new Ledger(requireLedger(repoRoot));
+    const entries = ledger.all();
+    ledger.close();
+    const repoName = repoRoot.split("/").pop() ?? repoRoot;
+    const body = /\.csv$/i.test(opts.output) ? renderReviewLogCsv(entries) : renderReviewLogMarkdown(entries, repoName);
+    writeFileSync(opts.output, body);
+    console.log(`[vibe-supervisor] 검토 기록 내보내기 완료: ${opts.output}`);
+  });
+
+program
+  .command("prompt-exception <promptHash>")
+  .description("차단된 프롬프트 해시를 로컬에서 예외 승인한다. 원장에는 해시와 사유만 남긴다")
+  .requiredOption("--note <text>", "예외 사유")
+  .action((promptHash, opts) => {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
+    const actor = git(["config", "user.email"], repoRoot) || "unknown";
+    try {
+      recordPromptException(repoRoot, promptHash, opts.note, actor);
+      console.log(`[vibe-supervisor] 프롬프트 예외 승인 완료 — hash=${promptHash.slice(0, 12)}… (${actor})`);
+    } catch (e: any) {
+      console.error(e.message);
+      process.exit(1);
+    }
+  });
+
+const claudeHooks = program.command("claude-hooks").description("Claude Code 훅을 .claude/settings.json에 설치·조회·제거한다");
+
+claudeHooks
+  .command("install")
+  .description("기존 설정을 보존한 채 VibeSupervisor 훅을 병합한다 (다시 실행해도 중복되지 않음)")
+  .option("--mode <block|warn>", "가드레일 모드. 기본 block", "block")
+  .action((opts) => {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
+    if (opts.mode !== "block" && opts.mode !== "warn") {
+      console.error("--mode는 block 또는 warn만 됩니다.");
+      process.exit(1);
+    }
+    const configPath = join(vsDir(repoRoot), "config.json");
+    const config = loadConfig(configPath);
+    config.claudeHooks.mode = opts.mode;
+    saveConfig(configPath, config);
+    const { path } = installClaudeHooks(repoRoot, resolveCliJs());
+    console.log(`Claude Code 훅을 설치했습니다: ${path} (모드: ${opts.mode})`);
+    console.log("기존 사용자 훅과 설정은 그대로 두었습니다. 제거: vibe-supervisor claude-hooks uninstall");
+  });
+
+claudeHooks
+  .command("status")
+  .description("설치된 VibeSupervisor Claude Code 훅과 가드레일 모드를 보여준다")
+  .action(() => {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
+    const settings = loadSettings(repoRoot);
+    const events = installedEvents(settings);
+    const mode = loadConfig(join(vsDir(repoRoot), "config.json")).claudeHooks.mode;
+    if (events.length === 0) {
+      console.log("Claude Code 훅이 설치되어 있지 않습니다. 'vibe-supervisor claude-hooks install'로 설치하세요.");
+      return;
+    }
+    console.log(`Claude Code 훅: ${events.join(", ")} (모드: ${mode})`);
+  });
+
+claudeHooks
+  .command("uninstall")
+  .description("VibeSupervisor가 넣은 Claude Code 훅만 제거하고 다른 설정은 유지한다")
+  .action(() => {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], process.cwd());
+    const { path } = uninstallClaudeHooks(repoRoot);
+    console.log(`Claude Code 훅을 제거했습니다: ${path}`);
+  });
+
+program
+  .command("hook <event>")
+  .description("Claude Code 훅 핸들러. stdin으로 훅 JSON을 읽고 로컬에서만 판정한다")
+  .action(async (event: string) => {
+    let input;
+    try {
+      input = parseHookInput(await readStdin());
+    } catch {
+      console.error("[vibe-supervisor] 훅 입력 JSON을 읽지 못했습니다.");
+      process.exit(0);
+    }
+    const cwd = input.cwd || process.cwd();
+    const result =
+      event === "user-prompt-submit"
+        ? handleUserPromptSubmit(input, cwd)
+        : event === "pre-tool-use"
+          ? handlePreToolUse(input, cwd)
+          : event === "post-tool-use"
+            ? handlePostToolUse(input, cwd)
+            : event === "stop"
+              ? handleStop(input, cwd)
+              : { exitCode: 0, stdout: "", stderr: `[vibe-supervisor] 알 수 없는 훅 이벤트: ${event}\n` };
+    if (result.stdout) process.stdout.write(result.stdout.endsWith("\n") ? result.stdout : result.stdout + "\n");
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exit(result.exitCode);
   });
 
 program.parseAsync();

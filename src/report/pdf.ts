@@ -49,21 +49,20 @@ export function htmlToPdf(html: string, outputPath: string): void {
     const htmlPath = join(dir, "report.html");
     writeFileSync(htmlPath, html);
     if (existsSync(out)) rmSync(out);
-    execFileSync(
-      browser,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-default-browser-check",
-        // 사용자의 브라우저 프로필·실행 중인 창과 섞이지 않게 임시 프로필을 쓴다.
-        `--user-data-dir=${join(dir, "profile")}`,
-        "--no-pdf-header-footer",
-        `--print-to-pdf=${out}`,
-        pathToFileURL(htmlPath).href,
-      ],
-      { stdio: "ignore", timeout: 60_000 }
-    );
+    const args = [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      // 사용자의 브라우저 프로필·실행 중인 창과 섞이지 않게 임시 프로필을 쓴다.
+      `--user-data-dir=${join(dir, "profile")}`,
+      "--no-pdf-header-footer",
+      `--print-to-pdf=${out}`,
+      pathToFileURL(htmlPath).href,
+    ];
+    // 컨테이너·CI의 Chrome은 sandbox 없이 띄워야 멈추지 않는다.
+    if (process.platform === "linux") args.unshift("--no-sandbox", "--disable-dev-shm-usage");
+    execFileSync(browser, args, { stdio: "ignore", timeout: 60_000 });
     if (!existsSync(out) || statSync(out).size === 0) {
       throw new Error(`브라우저(${browser})가 PDF를 만들지 못했습니다.`);
     }
