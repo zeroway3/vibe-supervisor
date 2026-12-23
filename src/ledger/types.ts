@@ -2,7 +2,20 @@ import type { ApprovalSignature } from "../signing/approval.js";
 
 export type OriginConfidence = "confirmed" | "estimated" | "unknown";
 
-export type LedgerEventType = "generated" | "detected" | "fixed" | "approved";
+export type ReviewDecision = "approved" | "rejected" | "pending";
+
+export type LedgerEventType =
+  | "generated"
+  | "detected"
+  | "fixed"
+  | "approved"
+  | "reviewed"
+  | "prompt_checked"
+  | "prompt_blocked"
+  | "tool_blocked"
+  | "ai_edit"
+  | "session_summary"
+  | "prompt_exception";
 
 export interface FileHash {
   path: string;
@@ -52,6 +65,55 @@ export type LedgerPayload =
        * "이 키 소유자가 이 내용으로 승인했다"는 근거가 된다. 선택 필드라
        * 서명 없는 승인·구버전 원장도 그대로 검증된다. */
       signature?: ApprovalSignature;
+    }
+  | {
+      kind: "reviewed";
+      /** 검토 대상 커밋. LedgerEntry.commitHash와 같다. */
+      commitHash: string;
+      aiTool: string | null;
+      /** 대상 커밋의 generated 이벤트가 원장에 기록된 시각. */
+      generatedAt: string;
+      reviewer: string;
+      decision: ReviewDecision;
+      reviewedAt: string;
+      note: string | null;
+    }
+  | {
+      kind: "prompt_checked" | "prompt_blocked";
+      /** 프롬프트 본문의 SHA-256. 원문·비밀값은 절대 넣지 않는다. */
+      promptHash: string;
+      ruleIds: string[];
+      decision: "allow" | "warn" | "block" | "exception";
+      sessionIdHash: string | null;
+    }
+  | {
+      kind: "tool_blocked";
+      toolName: string;
+      ruleIds: string[];
+      /** 파일 경로 또는 명령의 SHA-256. 명령 원문·비밀값은 넣지 않는다. */
+      targetHash: string;
+      decision: "block" | "warn";
+      sessionIdHash: string | null;
+    }
+  | {
+      kind: "ai_edit";
+      path: string;
+      contentHash: string;
+      toolName: string;
+      sessionIdHash: string | null;
+    }
+  | {
+      kind: "session_summary";
+      sessionIdHash: string | null;
+      promptChecked: number;
+      promptBlocked: number;
+      toolBlocked: number;
+      aiEdits: number;
+    }
+  | {
+      kind: "prompt_exception";
+      promptHash: string;
+      note: string;
     };
 
 export interface LedgerEntryInput {
